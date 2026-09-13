@@ -1,0 +1,15 @@
+.DS_Store
+
+# Swift/Xcode build output
+.build/
+derivedData/
+*.xcuserstate
+
+# Locally built application bundles and archives
+*.app/
+*.dmg
+*.zip
+
+# Local diagnostics and test binaries
+usage-token-tests
+ghostty-palette-tests
