@@ -1,0 +1,4 @@
+module DuckDB [system] {
+    header "duckdb.h"
+    export *
+}

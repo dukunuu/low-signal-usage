@@ -21,6 +21,43 @@ struct ModelRate {
     }
 }
 
+// Exact Mistral-hosted model IDs, not prices from another hosting provider.
+// Sources and verification date: research/mistral-model-pricing.md.
+// Vibe aliases use the first-party CLI's estimates, not subscription charges.
+enum MistralPricing {
+    static func rates(model: String) -> ModelRate? {
+        let input: Double, output: Double, cached: Double
+        let source: String
+        switch model {
+        case "mistral-large-4", "mistral-large-4-0", "mistral-large-latest":
+            (input, output, cached) = (0.7, 2.1, 0.07)
+            source = "Mistral published rates"
+        case "deepseek-v4-1-flash-1017":
+            (input, output, cached) = (0.3, 1.2, 0.007)
+            source = "Mistral published rates"
+        case "glm-5-2", "zai-glm-5-2":
+            (input, output, cached) = (1.4, 4.4, 0.14)
+            source = "Mistral published rates"
+        case "glm-5-3", "zai-glm-5-3", "zai-glm-5", "zai-glm-latest":
+            (input, output, cached) = (1.4, 4.4, 0.14)
+            source = "Mistral published rates"
+        case "glm-5-3-flash", "zai-glm-5-3-flash":
+            (input, output, cached) = (0.15, 0.5, 0.03)
+            source = "Mistral published rates"
+        case "mistral-vibe-cli-latest":
+            (input, output, cached) = (1.5, 7.5, 0.15)
+            source = "Vibe CLI v3.1.0 estimate"
+        case "mistral-vibe-cli-fast":
+            // The CLI leaves cached_input_price unset: cache uses input_price.
+            (input, output, cached) = (0.1, 0.3, 0.1)
+            source = "Vibe CLI v3.1.0 estimate"
+        default: return nil
+        }
+        return ModelRate(source: source, input: input, output: output, cacheRead: cached,
+                         cacheWrite: nil, cacheWrite1h: nil)
+    }
+}
+
 struct PricingCatalog {
     private var models: [String: [String: Any]] = [:]
     private var updated: Date?
@@ -73,13 +110,22 @@ struct PricingCatalog {
         rates(model: model)?.cost(input: input, output: output, cached: cached, write: write, longWrite: longWrite)
     }
     func rates(model: String) -> ModelRate? {
-        let vendor = model.hasPrefix("claude-") ? "anthropic/" : "openai/"
+        let vendor: String
+        if model.hasPrefix("claude-") { vendor = "anthropic/" }
+        else if model.hasPrefix("gemini-") { vendor = "google/" }
+        else if ["mistral-", "ministral-", "mixtral-", "devstral-", "codestral-", "voxtral-", "magistral-"].contains(where: { model.hasPrefix($0) }) {
+            vendor = "mistralai/"
+        } else { vendor = "openai/" }
         let id = model.contains("/") ? model : vendor + model
-        // Normalize dated Claude snapshots and numeric version separators only;
-        // never fuzzy-match a different model, variant, or batch tier.
-        let normalized = id.replacingOccurrences(of: #"-\d{8}$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(claude-(?:opus|sonnet|haiku)-\d+)-(\d+)$"#, with: "$1.$2", options: .regularExpression)
-        guard var raw = models[id] ?? models[normalized] else { return nil }
+        // Normalize dated Claude snapshots, numeric version separators, and Antigravity
+        // reasoning-effort suffixes only; never fuzzy-match a different model, variant, or batch tier.
+        func normalize(_ value: String) -> String {
+            value.replacingOccurrences(of: #"-\d{8}$"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"(claude-(?:opus|sonnet|haiku|fable)-\d+)-(\d+)$"#, with: "$1.$2", options: .regularExpression)
+        }
+        let normalized = normalize(id)
+        let effortStripped = normalize(id.replacingOccurrences(of: #"-(?:low|medium|high|xhigh)$"#, with: "", options: .regularExpression))
+        guard var raw = models[id] ?? models[normalized] ?? models[effortStripped] else { return nil }
         func convert(_ raw: [String: Any], threshold: Int64 = 0) -> ModelRate? {
             guard let i = value(raw["prompt"]), let o = value(raw["completion"]) else { return nil }
             return ModelRate(source: "OpenRouter", minimumPrompt: threshold, input: i * 1_000_000, output: o * 1_000_000,

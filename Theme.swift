@@ -1,116 +1,174 @@
 import SwiftUI
 import AppKit
 
-/// Ghostty's selected palette, resolved at launch. Low Signal is the fallback.
-/// Only the accent hues are read: surfaces, text and chrome come from AppKit's
-/// semantic colors so the app follows the system appearance.
-///
-/// This mirrors `Palette` in the Pomodoro app — same loader, same adaptation
-/// rule — so the two share one design language rather than one screenshot.
-enum Palette {
-    static func hex(_ value: UInt32) -> Color {
-        Color(
-            .sRGB,
-            red: Double((value >> 16) & 0xFF) / 255,
-            green: Double((value >> 8) & 0xFF) / 255,
-            blue: Double(value & 0xFF) / 255,
-            opacity: 1
-        )
-    }
+/// System colors and materials only, so every value follows Appearance,
+/// Increase Contrast and Reduce Transparency the way first-party apps do.
+enum Theme {
+    // MARK: - Accents
 
-    private static let values = GhosttyPalette.load()
-    private static func color(_ key: String, _ fallback: UInt32) -> Color {
-        let value = values[key]?.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) ?? ""
-        return hex(UInt32(value, radix: 16) ?? fallback)
-    }
+    /// Claude, and every dollar figure.
+    static let copper = Color(nsColor: .systemOrange)
+    /// Codex, token counts, and the app's own mark.
+    static let teal = Color(nsColor: .systemTeal)
+    /// Mistral Vibe, and cache reads.
+    static let violet = Color(nsColor: .systemPurple)
+    /// Antigravity CLI.
+    static let cobalt = Color(nsColor: .systemBlue)
+    /// A window at or past 90%.
+    static let urgent = Color(nsColor: .systemRed)
 
-    // Terminal roles, named as the theme file names them. These are the dark
-    // variants; `adaptive` derives the light-appearance counterpart.
-    static let red = color("palette.1", 0xc0807e)
-    static let green = color("palette.2", 0x91a58b)
-    static let yellow = color("palette.3", 0xb88f76)
-    static let blue = color("palette.4", 0x849aaf)
-    static let magenta = color("palette.5", 0xa092b4)
-    static let cyan = color("palette.6", 0x7fa6a2)
-    static let brightRed = color("palette.9", 0xd39893)
+    // MARK: - Surfaces
 
-    /// A terminal palette is tuned for a dark background; the same hex on a
-    /// white sheet is washed out. This pairs each accent with a deeper, more
-    /// saturated version of itself and lets AppKit pick per appearance, so one
-    /// Ghostty theme reads correctly in both light and dark mode.
-    static func adaptive(_ dark: Color) -> Color {
-        let onDark = NSColor(dark)
-        let onLight = deepened(onDark)
-        return Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? onDark : onLight
-        })
-    }
+    /// Content sits on quiet platters inside the glass popover; glass itself is
+    /// reserved for controls, as Apple's Liquid Glass guidance asks.
+    static let platter = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.075)
+            : NSColor(white: 1, alpha: 0.55)
+    })
+    /// Opaque platter for Reduce Transparency.
+    static let solidPlatter = Color(nsColor: .controlBackgroundColor)
+    static let hairline = Color(nsColor: .separatorColor)
+    static let trackFill = Color.primary.opacity(0.08)
+    /// Concentric with the panel: its 26-point corner minus the 12-point content inset.
+    static let platterCorner: CGFloat = 14
+}
 
-    private static func deepened(_ color: NSColor) -> NSColor {
-        guard let srgb = color.usingColorSpace(.sRGB) else { return color }
-        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
-        srgb.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
-        return NSColor(hue: hue,
-                       saturation: min(1, saturation * 1.55 + 0.12),
-                       brightness: min(brightness, 0.62),
-                       alpha: alpha)
+private struct Platter: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var corner: CGFloat
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: corner, style: .continuous)
+        content
+            .background(reduceTransparency ? Theme.solidPlatter : Theme.platter, in: shape)
+            .overlay { shape.strokeBorder(Theme.hairline.opacity(reduceTransparency ? 0.8 : 0.25), lineWidth: 0.5).allowsHitTesting(false) }
     }
 }
 
-enum Theme {
-    // MARK: - Accents
-    //
-    // The only colors the app chooses for itself. Everything that identifies a
-    // provider, a window or a number keeps the terminal palette; every surface
-    // and label is AppKit's.
+private struct GlassCapsule: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var tint: Color?
+    var morphID: String?
+    var namespace: Namespace.ID?
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency {
+            let glass = content.glassEffect(.regular.tint(tint).interactive(), in: Capsule())
+            // Shapes sharing an ID inside a GlassEffectContainer morph into each other.
+            if let morphID, let namespace { glass.glassEffectID(morphID, in: namespace) } else { glass }
+        } else {
+            content.background(tint ?? Theme.solidPlatter, in: Capsule())
+                .overlay { Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5).allowsHitTesting(false) }
+        }
+    }
+}
 
-    /// Codex, token counts, and the app's own mark.
-    static let teal = Palette.adaptive(Palette.cyan)
-    /// Claude, and every dollar figure.
-    static let copper = Palette.adaptive(Palette.yellow)
-    /// The weekly window and cache reads.
-    static let violet = Palette.adaptive(Palette.magenta)
-    /// A window at or past 90%.
-    static let urgent = Palette.adaptive(Palette.brightRed)
+extension View {
+    /// A grouped content surface, like a System Settings section or Control Center module.
+    func platter(corner: CGFloat = Theme.platterCorner) -> some View { modifier(Platter(corner: corner)) }
 
-    // MARK: - Semantic surfaces
-    //
-    // Named for the role rather than the shade, and resolved by AppKit, so
-    // every one of these flips with System Settings › Appearance.
+    /// Interactive Liquid Glass for floating controls.
+    func glassCapsule(tint: Color? = nil, morphID: String? = nil, in namespace: Namespace.ID? = nil) -> some View {
+        modifier(GlassCapsule(tint: tint, morphID: morphID, namespace: namespace))
+    }
+}
 
-    /// Behind the content, when a material is not available.
-    static let background = Color(nsColor: .windowBackgroundColor)
+// MARK: - Motion
 
-    /// A raised box on that background. `controlBackgroundColor` is the right
-    /// answer in light mode — white on grey — but in dark mode it is *darker*
-    /// than the window, which sinks a card instead of raising it. System
-    /// Settings lifts its boxes with a white wash instead, so do the same.
-    static let surface = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(white: 1, alpha: 0.06)
-            : .controlBackgroundColor
-    })
+/// One motion vocabulary for the whole panel: springs for movement, short eases for fades.
+enum Motion {
+    /// Navigation, toggles and anything that moves.
+    static let spring = Animation.spring(duration: 0.42, bounce: 0.14)
+    /// Data arriving: rings, numbers, bars.
+    static let data = Animation.smooth(duration: 0.55)
+    /// Fades used when Reduce Motion is on.
+    static let fade = Animation.easeInOut(duration: 0.2)
 
-    static let border = Color(nsColor: .separatorColor)
+    static func spring(reduced: Bool) -> Animation { reduced ? fade : spring }
+}
 
-    /// Unfilled track behind a progress bar. A translucent label tint rather
-    /// than a fixed grey, so it sits correctly on glass or on an opaque card.
-    static let trackFill = Color.primary.opacity(0.08)
+private struct BlurSlide: ViewModifier {
+    var offset: CGSize
+    var active: Bool
+    func body(content: Content) -> some View {
+        content
+            .offset(active ? offset : .zero)
+            .scaleEffect(active ? 0.985 : 1)
+            .blur(radius: active ? 8 : 0)
+            .opacity(active ? 0 : 1)
+    }
+}
 
-    static let textMuted = Color.secondary
-    /// Captions, footnotes and disclosure detail — one step quieter.
-    static let textFaint = Color(nsColor: .tertiaryLabelColor)
+extension AnyTransition {
+    /// Content arriving from `offset` while it sharpens and fades in; leaving content blurs out in place,
+    /// so the direction is always right however quickly the user switches.
+    static func blurSlide(from offset: CGSize, reduced: Bool = false) -> AnyTransition {
+        guard !reduced else { return .opacity }
+        return .asymmetric(
+            insertion: .modifier(active: BlurSlide(offset: offset, active: true), identity: BlurSlide(offset: .zero, active: false)),
+            removal: .modifier(active: BlurSlide(offset: .zero, active: true), identity: BlurSlide(offset: .zero, active: false)))
+    }
+}
 
-    // MARK: - Typography
+/// A provider's mark on a colored squircle, in the manner of System Settings icons.
+struct ProviderIcon: View {
+    let symbol: String
+    let accent: Color
+    var size: CGFloat = 28
 
-    /// Numerals that do not jitter as a counter ticks. SF Rounded is the face
-    /// the system's own readouts use, and the one the Pomodoro clock uses.
-    static func clockFont(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
-        .system(size: size, weight: weight, design: .rounded).monospacedDigit()
+    /// Each tool's own mark, keyed by its provider symbol; the SF Symbol remains the fallback.
+    private static let logoNames = [
+        "sparkle": "Claude", "terminal": "Codex", "sun.max.fill": "Mistral",
+        "sparkles": "Antigravity", "chevron.left.forwardslash.chevron.right": "OpenCode",
+    ]
+    @MainActor private static var logos: [String: NSImage] = [:]
+
+    @MainActor private var logo: NSImage? {
+        guard let name = Self.logoNames[symbol] else { return nil }
+        if let cached = Self.logos[name] { return cached }
+        guard let url = Bundle.main.url(forResource: name, withExtension: "svg"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        image.isTemplate = true
+        Self.logos[name] = image
+        return image
     }
 
-    /// The standard readout size for a labelled statistic.
-    static let statValue = Font.system(.title3, design: .rounded).weight(.medium).monospacedDigit()
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            .fill(accent.gradient)
+            .frame(width: size, height: size)
+            .overlay {
+                if let logo {
+                    Image(nsImage: logo).resizable().scaledToFit().padding(size * 0.2)
+                } else {
+                    Image(systemName: symbol).font(.system(size: size * 0.48, weight: .semibold))
+                }
+            }
+            .foregroundStyle(.white)
+            .shadow(color: accent.opacity(0.35), radius: 3, y: 1)
+            .accessibilityHidden(true)
+    }
+}
 
-    static let cardCorner: CGFloat = 12
+/// A capacity ring with the value in its center.
+struct UsageRing: View {
+    let progress: Double
+    let label: String
+    let color: Color
+    var size: CGFloat = 44
+    var lineWidth: CGFloat = 5
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(color.opacity(0.18), lineWidth: lineWidth)
+            Circle().trim(from: 0, to: max(0.001, progress))
+                .stroke(color.gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            Text(label).font(.system(size: size * 0.26, weight: .semibold, design: .rounded))
+                .monospacedDigit().minimumScaleFactor(0.7).lineLimit(1).padding(.horizontal, lineWidth + 2)
+                .contentTransition(.numericText(value: progress))
+        }
+        .frame(width: size, height: size)
+        .animation(Motion.data, value: progress)
+        .animation(Motion.data, value: color)
+    }
 }

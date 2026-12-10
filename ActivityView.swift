@@ -3,229 +3,275 @@ import SwiftUI
 struct ActivityView: View {
     let tools: [ToolTokens]
     let loading: Bool
-    @State private var weekOffset = 0
-    @State private var selectedDay: Date?
-    @State private var allHistory = false
+    @ObservedObject var period: Period
+    final class Period: ObservableObject {
+        @Published var weekOffset = 0
+        @Published var selectedDay: Date?
+        @Published var allHistory = false
+    }
+    private var weekOffset: Int {
+        get { period.weekOffset }
+        nonmutating set { period.weekOffset = newValue }
+    }
+    private var selectedDay: Date? {
+        get { period.selectedDay }
+        nonmutating set { period.selectedDay = newValue }
+    }
+    private var allHistory: Bool {
+        get { period.allHistory }
+        nonmutating set { period.allHistory = newValue }
+    }
+    @AppStorage("selectedClaudeAccount") private var selectedClaudeAccount = "claude"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var calendar: Calendar { .current }
-    private var start: Date {
-        let current = calendar.dateInterval(of: .weekOfYear, for: Date())!.start
-        return calendar.date(byAdding: .weekOfYear, value: weekOffset, to: current)!
+    private var days: [Date] {
+        let week = calendar.dateInterval(of: .weekOfYear, for: Date())!.start
+        let start = calendar.date(byAdding: .weekOfYear, value: weekOffset, to: week)!
+        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
     }
-    private var days: [Date] { (0..<7).map { calendar.date(byAdding: .day, value: $0, to: start)! } }
+
+    var body: some View {
+        let days = days
+        let start = selectedDay ?? days[0]
+        let end = next(selectedDay ?? days[6])
+        let periodTools = allHistory ? tools : tools.map { $0.scoped(from: start, to: end) }
+        let active = periodTools.filter { $0.total > 0 }
+        VStack(alignment: .leading, spacing: 10) {
+            summary(active, days: days)
+            if !allHistory {
+                chart(days).transition(.blurSlide(from: CGSize(width: 0, height: -12), reduced: reduceMotion))
+            }
+            if active.isEmpty {
+                Text(loading ? "Reading activity…" : "No activity in this period")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 24)
+            } else {
+                Text("Apps").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+                    .padding(.leading, 6).padding(.top, 4)
+                VStack(spacing: 0) {
+                    let apps = AppTokens.grouped(active)
+                    ForEach(apps) { app in
+                        if app.id != apps.first?.id { Divider().padding(.leading, 44).padding(.trailing, 12) }
+                        appRow(app, periodTools: periodTools)
+                    }
+                }.platter()
+            }
+        }
+    }
+
+    private func summary(_ visible: [ToolTokens], days: [Date]) -> some View {
+        let input = visible.reduce(0) { $0 + $1.input }
+        let output = visible.reduce(0) { $0 + $1.output }
+        let cached = visible.reduce(0) { $0 + $1.cached }
+        let partial = visible.contains { $0.incompleteSplit } ? "+" : ""
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(allHistory ? "All time" : selectedDay?.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()) ?? (weekOffset == 0 ? "This week" : "Week of \(dateLabel(days[0]))"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .contentTransition(.interpolate)
+                Spacer()
+                Picker("Period", selection: Binding(get: { allHistory }, set: { all in animate { allHistory = all; selectedDay = nil } })) {
+                    Text("Week").tag(false)
+                    Text("All").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            }
+            HStack(alignment: .firstTextBaseline) {
+                stat("Tokens", compact(visible.reduce(0) { $0 + $1.total }), large: true, tint: Theme.teal)
+                Spacer()
+                stat("Est. API value", money(visible), large: true, tint: Theme.copper)
+                    .help("Estimated from local token counts, not subscription charges. + indicates partial pricing. \(tools.first?.pricingStatus ?? "")")
+            }
+            HStack {
+                stat("Input", compact(input) + partial).help("Includes cached input. + indicates an incomplete token breakdown.")
+                Spacer()
+                stat("Output", compact(output) + partial).help("Includes reasoning tokens.")
+                Spacer()
+                stat("Cache read", compact(cached))
+            }
+        }.padding(14).platter()
+    }
+
+    private func chart(_ days: [Date]) -> some View {
+        let totals = tools.flatMap(\.daily).reduce(into: [Date: Int64]()) { sums, row in
+            if let day = row.day { sums[day, default: 0] += row.total }
+        }
+        let counts = days.map { totals[$0, default: 0] }
+        let peak = max(counts.max() ?? 0, 1)
+        return VStack(spacing: 10) {
+            HStack {
+                Button { animate { weekOffset -= 1; selectedDay = nil } } label: { chevron("chevron.left") }
+                    .buttonStyle(.plain).accessibilityLabel("Previous week")
+                Spacer()
+                Button { animate { selectedDay = nil } } label: {
+                    Text("\(dateLabel(days[0])) – \(dateLabel(days[6]))").font(.system(size: 12, weight: .semibold))
+                }.buttonStyle(.plain).help("Show week totals")
+                Spacer()
+                Button { animate { weekOffset += 1; selectedDay = nil } } label: { chevron("chevron.right") }
+                    .buttonStyle(.plain).disabled(weekOffset >= 0).opacity(weekOffset >= 0 ? 0.35 : 1)
+                    .accessibilityLabel("Next week")
+            }
+            HStack(spacing: 4) {
+                ForEach(Array(days.enumerated()), id: \.element) { index, day in
+                    let selected = selectedDay == day
+                    let future = day > calendar.startOfDay(for: Date())
+                    let count = counts[index]
+                    Button { animate { selectedDay = selected ? nil : day } } label: {
+                        let dimmed = selectedDay != nil && !selected
+                        VStack(spacing: 6) {
+                            Capsule().fill(Theme.trackFill)
+                                .frame(width: 18, height: 64)
+                                .overlay(alignment: .bottom) {
+                                    Capsule().fill(Theme.teal.gradient.opacity(dimmed ? 0.35 : 1))
+                                        .frame(height: count > 0 ? max(6, 64 * Double(count) / Double(peak)) : 0)
+                                }
+                            Text(day.formatted(.dateTime.weekday(.narrow)))
+                                .font(.system(size: 10, weight: calendar.isDateInToday(day) ? .bold : .medium))
+                                .foregroundStyle(calendar.isDateInToday(day) ? Theme.teal : (selected ? .primary : .secondary))
+                        }.frame(maxWidth: .infinity).padding(.vertical, 6)
+                            .background(selected ? Theme.teal.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(future)
+                        .opacity(future ? 0.5 : 1)
+                        .accessibilityLabel(day.formatted(date: .complete, time: .omitted))
+                        .accessibilityValue("\(count.formatted()) tokens")
+                        .accessibilityAddTraits(selected ? [.isSelected] : [])
+                        .help("\(count.formatted()) tokens")
+                }
+            }
+        }.padding(12).platter()
+    }
+
+    private func appRow(_ app: AppTokens, periodTools: [ToolTokens]) -> some View {
+        let accounts = periodTools.filter { $0.name == app.name && $0.accountTitle != nil }
+        let selected = accounts.first { $0.account == selectedClaudeAccount } ?? accounts.first
+        return DisclosureGroup {
+            VStack(alignment: .leading, spacing: 10) {
+                if let selected {
+                    if accounts.count > 1 {
+                        Picker("Claude account", selection: Binding(get: { selected.account }, set: { selectedClaudeAccount = $0 })) {
+                            ForEach(accounts) { Text($0.accountTitle ?? $0.provider).tag($0.account) }
+                        }.controlSize(.small)
+                    }
+                    providerDetails(selected)
+                } else {
+                    ForEach(app.providers) { providerDetails($0) }
+                }
+            }.padding(.top, 9)
+        } label: {
+            HStack(spacing: 9) {
+                let (symbol, color) = marker(app.providers.first?.provider, mixed: Set(app.providers.map(\.provider)).count > 1)
+                ProviderIcon(symbol: symbol, accent: color, size: 22)
+                Text(app.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                Spacer()
+                Text(compact(app.total)).foregroundStyle(.secondary).help("\(app.total.formatted()) tokens")
+                Text(money(app.providers)).help("Estimated API value")
+            }.font(.caption).monospacedDigit()
+        }.padding(.horizontal, 12).padding(.vertical, 9)
+    }
+
+    private func providerDetails(_ tool: ToolTokens) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(tool.providerTitle).fontWeight(.semibold)
+                Spacer()
+                Text("\(compact(tool.total)) tokens")
+                Text(money([tool])).foregroundStyle(Theme.copper)
+            }.monospacedDigit().help(tool.note)
+            if tool.note.hasPrefix("Partial:") { Text(tool.note).foregroundStyle(Theme.urgent) }
+            if tool.total == 0 { Text("No activity in this period").foregroundStyle(.secondary) }
+            ForEach(tool.models, id: \.name) { model in
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            stat("Input", model.input.map(compact) ?? "—")
+                            Spacer()
+                            stat("Output", model.output.map(compact) ?? "—")
+                            Spacer()
+                            stat("Cache read", compact(model.cached))
+                        }
+                        if model.cacheWrite > 0 { Text("Cache write · \(compact(model.cacheWrite))").foregroundStyle(.secondary) }
+                        if let rates = model.rates {
+                            DisclosureGroup("Rates · USD / 1M tokens") { ModelPricingView(rates: rates) }
+                        }
+                    }.padding(.top, 6)
+                } label: {
+                    HStack {
+                        Text(model.name).lineLimit(1).help(model.name)
+                        Spacer()
+                        Text(model.cost.map { $0.formatted(.currency(code: "USD")) + (model.incompletePrice ? "+" : "") } ?? "—")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }.padding(8).background(Theme.trackFill.opacity(0.7), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+        }.font(.caption)
+    }
+
+    private func stat(_ label: String, _ value: String, large: Bool = false, tint: Color? = nil) -> some View {
+        VStack(alignment: .leading, spacing: large ? 2 : 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(size: large ? 26 : 13, weight: large ? .semibold : .medium, design: large ? .rounded : .default))
+                .monospacedDigit().foregroundStyle(tint ?? .primary)
+                .contentTransition(.numericText())
+                .lineLimit(1).minimumScaleFactor(0.65)
+        }.accessibilityElement(children: .combine)
+    }
+
+    private func animate(_ change: () -> Void) {
+        withAnimation(Motion.spring(reduced: reduceMotion), change)
+    }
+
+    private func chevron(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .frame(width: 24, height: 24).background(Theme.trackFill, in: Circle()).contentShape(Circle())
+    }
+
+    private func dateLabel(_ day: Date) -> String { day.formatted(.dateTime.month(.abbreviated).day()) }
     private func next(_ day: Date) -> Date { calendar.date(byAdding: .day, value: 1, to: day)! }
-    private func scoped(_ day: Date) -> [ToolTokens] { tools.map { $0.scoped(from: day, to: next(day)) }.filter { $0.total > 0 } }
-    private var visible: [ToolTokens] {
-        if allHistory { return tools.filter { $0.total > 0 } }
-        if let selectedDay { return scoped(selectedDay) }
-        return tools.map { $0.scoped(from: start, to: next(days[6])) }.filter { $0.total > 0 }
-    }
     private func compact(_ n: Int64) -> String { n.formatted(.number.notation(.compactName)) }
     private func money(_ tools: [ToolTokens]) -> String {
-        if tools.contains(where: { $0.total > 0 }) && tools.allSatisfy({ $0.models.allSatisfy { $0.cost == nil } }) { return "Unavailable" }
+        if tools.contains(where: { $0.total > 0 }) && tools.allSatisfy({ $0.models.allSatisfy { $0.cost == nil } }) { return "—" }
         return tools.reduce(0) { $0 + $1.cost }.formatted(.currency(code: "USD")) + (tools.contains { $0.unpriced } ? "+" : "")
     }
-    private var total: Int64 { visible.reduce(0) { $0 + $1.total } }
-    private var input: Int64 { visible.reduce(0) { $0 + $1.input } }
-    private var output: Int64 { visible.reduce(0) { $0 + $1.output } }
-    private var incompleteSplit: Bool { visible.contains { $0.incompleteSplit } }
-    private var cached: Int64 { visible.reduce(0) { $0 + $1.cached } }
-    private var peak: Int64 { max(1, days.map { day in scoped(day).reduce(0) { $0 + $1.total } }.max() ?? 1) }
-    private var period: String {
-        if allHistory { return "All retained history" }
-        if let selectedDay { return selectedDay.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()) }
-        return weekOffset == 0 ? "This week" : "Week of \(start.formatted(.dateTime.month(.abbreviated).day()))"
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Activity").font(.headline)
-                    Text("Your local AI footprint").font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button(allHistory ? "Weekly" : "All time") { allHistory.toggle(); selectedDay = nil }
-                    .usageToolbarButton().controlSize(.small)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                Text(period).font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(money(visible)).font(Theme.clockFont(30, weight: .semibold)).foregroundStyle(Theme.copper)
-                    Text("API value").font(.subheadline).foregroundStyle(.secondary)
-                    Spacer()
-                }
-                HStack {
-                    metric("Tokens", compact(total), Theme.teal)
-                    Spacer()
-                    metric("Cache read", compact(cached), Theme.violet)
-                    Spacer()
-                    metric("Input cached", input == 0 || incompleteSplit ? "—" : "\(Int(Double(cached) / Double(input) * 100))%", .primary)
-                }
-                Divider()
-                HStack {
-                    metric("Input · includes cache", compact(input) + (incompleteSplit ? "+" : ""), Theme.teal)
-                    Spacer()
-                    metric("Output", compact(output) + (incompleteSplit ? "+" : ""), Theme.copper)
-                }.help("\(input.formatted()) input tokens (including cache reads/writes); \(output.formatted()) output tokens. Reasoning is included in output, not added twice.")
-            }.padding(16).usageCard()
-
-            if !allHistory {
-                VStack(spacing: 4) {
-                    HStack {
-                        Button { weekOffset -= 1; selectedDay = nil } label: {
-                            Image(systemName: "chevron.left").frame(width: 14, height: 16)
-                        }.help("Previous week").accessibilityLabel("Previous week")
-                        Spacer()
-                        Button { selectedDay = nil } label: {
-                            Text("\(start.formatted(.dateTime.month(.abbreviated).day())) – \(days[6].formatted(.dateTime.month(.abbreviated).day()))")
-                                .font(.subheadline.weight(.semibold))
-                        }.help("Show week totals")
-                        Spacer()
-                        Button { weekOffset += 1; selectedDay = nil } label: {
-                            Image(systemName: "chevron.right").frame(width: 14, height: 16)
-                        }.disabled(weekOffset >= 0).help("Next week").accessibilityLabel("Next week")
-                    }.usageToolbarButton().controlSize(.small).padding(.horizontal, 4).padding(.bottom, 8)
-                    ForEach(days, id: \.self) { day in
-                        dayRow(day)
-                    }
-                }.padding(10).usageCard()
-            }
-            HStack {
-                Text("By app").font(.callout.weight(.semibold))
-                Spacer()
-                Text(selectedDay == nil ? "Expand for models" : "Selected day").font(.caption)
-            }.foregroundStyle(.secondary)
-            if visible.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "moon.zzz").font(.title).foregroundStyle(Theme.teal)
-                    Text(loading ? "Reading local activity…" : "No activity in this period")
-                        .font(.callout.weight(.medium))
-                    Text("Only apps with recorded usage appear here.").font(.caption).foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity).padding(.vertical, 20)
-            }
-            ForEach(visible.sorted { $0.total > $1.total }, id: \.name) { tool in
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(tool.models.filter { $0.total > 0 }, id: \.name) { model in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(model.name).lineLimit(1).help(model.name)
-                                    Spacer()
-                                    Text(model.cost.map { $0.formatted(.currency(code: "USD")) + (model.incompletePrice ? "+" : "") } ?? "Unavailable")
-                                        .foregroundStyle(Theme.copper)
-                                }.font(.subheadline.weight(.medium))
-                                HStack {
-                                    Text("Input \(model.input.map(compact) ?? "—")")
-                                    Spacer()
-                                    Text("Output \(model.output.map(compact) ?? "—")")
-                                }.font(.subheadline).monospacedDigit()
-                                Text("Of input: \(compact(model.cached)) cache read · \(compact(model.cacheWrite)) cache write")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                DisclosureGroup("Model pricing · USD / 1M tokens") {
-                                    if let rates = model.rates {
-                                        ModelPricingView(rates: rates)
-                                    } else {
-                                        Text("No published rates available. Any dollar value above comes from the app's recorded estimate.")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }.font(.caption).padding(.top, 4)
-                            }.help("\(model.total.formatted()) total; \(model.input.map { $0.formatted() } ?? "unknown") input; \(model.output.map { $0.formatted() } ?? "unknown") output; \(model.cached.formatted()) cache read; \(model.cacheWrite.formatted()) cache write")
-                        }
-                        Text(tool.note).font(.caption2).foregroundStyle(Theme.textFaint)
-                    }.padding(.top, 10)
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: tool.provider == "Claude" ? "sparkle" : "terminal")
-                            .foregroundStyle(tool.provider == "Claude" ? Theme.copper : Theme.teal)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(tool.name).font(.callout.weight(.semibold))
-                            Text("\(compact(tool.input)) in · \(compact(tool.output)) out\(tool.incompleteSplit ? " · partial" : "")")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .help("\(tool.total.formatted()) total tokens. Input includes cached tokens.")
-                        }
-                        Spacer()
-                        Text(money([tool])).font(.callout.weight(.medium)).monospacedDigit()
-                    }
-                }.padding(14).usageCard()
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Label(tools.first?.pricingStatus ?? "Loading prices…", systemImage: "globe")
-                Text("Input includes cache reads/writes. Output includes reasoning. Estimated API value, not subscription charges. Current rates applied to local history. + means incomplete pricing or token breakdown.")
-                if tools.contains(where: { $0.daily.contains { $0.day == nil && $0.total > 0 } }) {
-                    Text("Undated usage appears only in All time.")
-                }
-            }.font(.caption2).foregroundStyle(Theme.textFaint).fixedSize(horizontal: false, vertical: true)
+    private func marker(_ provider: String?, mixed: Bool) -> (String, Color) {
+        if mixed { return ("square.stack.3d.up", Theme.teal) }
+        switch provider {
+        case "Claude": return ("sparkle", Theme.copper)
+        case "Mistral": return ("sun.max.fill", Theme.violet)
+        case "Antigravity": return ("sparkles", Theme.cobalt)
+        case "OpenCode": return ("chevron.left.forwardslash.chevron.right", Theme.teal)
+        default: return ("terminal", Theme.teal)
         }
-    }
-    private func metric(_ label: String, _ value: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(Theme.statValue).foregroundStyle(color)
-        }
-    }
-    private func dayRow(_ day: Date) -> some View {
-        let entries = scoped(day)
-        let count = entries.reduce(Int64(0)) { $0 + $1.total }
-        let selected = selectedDay == day
-        let future = day > calendar.startOfDay(for: Date())
-        return Button { selectedDay = selected ? nil : day } label: {
-            HStack(spacing: 10) {
-                Text(day.formatted(.dateTime.weekday(.abbreviated)))
-                    .font(.subheadline.weight(calendar.isDateInToday(day) ? .bold : .regular)).frame(width: 30, alignment: .leading)
-                GeometryReader { geometry in
-                    Capsule().fill(Theme.trackFill)
-                    Capsule().fill(selected ? Theme.copper : Theme.teal.opacity(0.65))
-                        .frame(width: geometry.size.width * CGFloat(count) / CGFloat(peak))
-                }.frame(height: 5)
-                Text(future ? "—" : compact(count)).frame(width: 48, alignment: .trailing)
-                Text(future ? "—" : money(entries)).frame(width: 65, alignment: .trailing).foregroundStyle(Theme.copper)
-            }.font(.caption).monospacedDigit().padding(.horizontal, 9).padding(.vertical, 8)
-                .background(selected ? Theme.teal.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(future)
-            .accessibilityAddTraits(selected ? [.isSelected] : [])
-            .help("\(day.formatted(date: .complete, time: .omitted)): \(count.formatted()) tokens. Click for daily breakdown.")
     }
 }
 
 private struct ModelPricingView: View {
     let rates: ModelRate
-    private func price(_ value: Double?) -> String {
-        value.map { "$" + $0.formatted(.number.precision(.fractionLength(0...6))) } ?? "Not listed"
-    }
-    private func row(_ name: String, _ value: Double?) -> some View {
-        HStack {
-            Text(name).foregroundStyle(.secondary)
-            Spacer()
-            Text(price(value)).monospacedDigit()
-        }.font(.caption)
-    }
-    private func table(_ rate: ModelRate, title: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            row("Uncached input", rate.input)
-            row("Output", rate.output)
-            row("Cache read", rate.cacheRead)
-            row("Cache write", rate.cacheWrite)
-            if rate.cacheWrite1h != nil { row("Cache write · 1 hour", rate.cacheWrite1h) }
-        }
-    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(rates.source).font(.caption.weight(.medium))
-                Spacer()
-                if rates.source == "OpenRouter" {
-                    Link("Catalog ↗", destination: URL(string: "https://openrouter.ai/models")!)
-                        .font(.caption)
-                }
-            }
-            table(rates, title: "Base · USD per million tokens")
+        VStack(alignment: .leading, spacing: 7) {
+            table(rates, title: rates.source)
             ForEach(Array(rates.tiers.enumerated()), id: \.offset) { _, tier in
                 Divider()
                 table(tier, title: "Prompts ≥ \(tier.minimumPrompt.formatted()) tokens")
             }
-            Text("Current list rates, not subscription fees. Input tiers include cached tokens; unavailable rate fields may use a fallback estimate.")
-                .font(.caption2).foregroundStyle(Theme.textFaint).fixedSize(horizontal: false, vertical: true)
-        }.padding(10).background(Theme.trackFill, in: RoundedRectangle(cornerRadius: 8)).padding(.top, 6)
+        }.padding(.vertical, 7)
+    }
+
+    private func table(_ rate: ModelRate, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).fontWeight(.semibold)
+            row("Uncached input", rate.input)
+            row("Output", rate.output)
+            row("Cache read", rate.cacheRead)
+            row("Cache write", rate.cacheWrite)
+            if let long = rate.cacheWrite1h { row("Cache write · 1 hour", long) }
+        }
+    }
+
+    private func row(_ name: String, _ value: Double?) -> some View {
+        HStack {
+            Text(name).foregroundStyle(.secondary)
+            Spacer()
+            Text(value.map { "$" + $0.formatted(.number.precision(.fractionLength(0...6))) } ?? "—").monospacedDigit()
+        }
     }
 }
