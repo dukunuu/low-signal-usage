@@ -36,7 +36,9 @@ There is no Xcode project or package manager requirement. On the first build, th
 
 ## Install and run
 
-Clone the repository, build the app, and launch it:
+On Apple silicon, download the zip from the [latest release](https://github.com/dukunuu/low-signal-usage/releases/latest), unzip it, and move **Low Signal Usage.app** to Applications. The app is ad-hoc signed, not notarized, so macOS blocks the first launch: open it once, then choose **Open Anyway** in **System Settings → Privacy & Security**. Or clear the download flag with `xattr -dr com.apple.quarantine "/Applications/Low Signal Usage.app"`.
+
+To build from source instead, clone the repository, build the app, and launch it:
 
 ```sh
 git clone https://github.com/dukunuu/low-signal-usage.git
